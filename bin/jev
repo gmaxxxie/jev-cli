@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-jev — TypeSafe Jev System One 决策模型 CLI（官方直连 / OpenRouter 网关）
+jev — TypeSafe Jev System One 决策模型 CLI（官方直连 / OpenRouter / magpie 本地路由）
 
 三种问题类型（wire 格式）：
   noul    二值判断，返回 P(true) ∈ [0,1]；可选 criteria: {"true": ..., "false": ...}（两键都带）
@@ -29,16 +29,17 @@ jev — TypeSafe Jev System One 决策模型 CLI（官方直连 / OpenRouter 网
   # 从文件读 state
   jev @state.txt -q ok:一切正常吗?
 
-API 网关（TypeSafe 官方直连 / OpenRouter，可手动切换）：
+API 网关（TypeSafe 官方直连 / OpenRouter / magpie 本地路由，可手动切换）：
   官方直连与 OpenRouter 模型与价格相同（$0.042/1M input，output 免费），只是网关不同。
-  默认走官方直连；需要 OpenRouter 时手动切。
+  默认走官方直连；需要 OpenRouter、或想复用本机 magpie 的 TypeSafe key 时手动切。
 
     jev --status              # 看当前走哪个网关
     jev --use openrouter      # 切到 OpenRouter（经 OpenRouter 转发）
+    jev --use magpie          # 切到本机 magpie 路由（http://127.0.0.1:3425，不需要 key）
     jev --use official        # 切回 TypeSafe 官方直连（api.typesafe.ai）
 
   优先级（高 → 低）：命令行 flag > 环境变量 > ~/.pi/agent/jev-gateway.json > 默认 official
-    -g/--gateway  JEV_GATEWAY     显式指定本次调用的网关（official | openrouter）
+    -g/--gateway  JEV_GATEWAY     显式指定本次调用的网关（official | openrouter | magpie）
     -e/--endpoint JEV_ENDPOINT    显式指定端点
     -m/--model    JEV_MODEL       显式指定模型
 
@@ -47,6 +48,7 @@ API Key 来源（按优先级）：
   2. 按网关自动选：
      openrouter → OPENROUTER_API_KEY → ~/.pi/agent/auth.json 的 openrouter.key
      official   → TYPESAFE_API_KEY   → ~/.pi/agent/pi-typesafe/auth.json 的 apiKey
+     magpie     → 不需要 key（本机路由不校验 Authorization；设了 JEV_API_KEY 会原样带上）
 """
 import argparse
 import json
@@ -68,6 +70,13 @@ GATEWAY_PRESETS = {
         "models_path": "/v1/models",
         "model_prefix": "jev-",
     },
+    "magpie": {
+        "endpoint": "http://127.0.0.1:3425/v1/systemone",
+        "model": "typesafe/jev-latest",
+        "label": "magpie 本地路由（http://127.0.0.1:3425 → TypeSafe Jev）",
+        "probe_url": "http://127.0.0.1:3425/",
+        "model_prefix": "typesafe/jev-",
+    },
 }
 DEFAULT_GATEWAY = "official"
 
@@ -86,10 +95,11 @@ VALID_TYPES = ("noul", "choice", "score")
 KEY_HINTS = {
     "official": f"--key / JEV_API_KEY / TYPESAFE_API_KEY，或 {TYPESAFE_AUTH_JSON} 的 apiKey",
     "openrouter": f"--key / JEV_API_KEY / OPENROUTER_API_KEY，或 {AUTH_JSON} 的 openrouter.key",
+    "magpie": "无需 key（本机 magpie 路由不校验 Authorization；可用 JEV_API_KEY 覆盖）",
 }
 
 # 计价：官方直连与 OpenRouter 同价 $0.042 / 1M input tokens，output 免费。
-# 无 cost 时按同一单价估算。
+# magpie 路由的计费由 magpie 自己决定，此处不推测（无 cost 时按同一单价估算）。
 USD_PER_MTOK = 0.042
 
 
@@ -147,6 +157,9 @@ def resolve_api_key(explicit=None, gateway=DEFAULT_GATEWAY):
             f"官方 TypeSafe API key：请用 --key / JEV_API_KEY / TYPESAFE_API_KEY，"
             f"或在 {TYPESAFE_AUTH_JSON} 里配置 apiKey（pi 里跑 /typesafe login）",
         )
+    if gateway == "magpie":
+        # 本机 magpie 不校验 Authorization（不带 key 也 200）；给个非空占位符即可。
+        return "magpie"
     env = os.environ.get("OPENROUTER_API_KEY")
     if env:
         return env
@@ -225,8 +238,9 @@ def model_gateway_conflict(model, gateway):
     """模型名是否属于另一条网关（各网关命名空间不通用）。
 
     OpenRouter 用 `typesafe/jev-1.13`；官方直连只认 `jev-…`
-    （如 jev-latest / jev-preview / jev-1.13.0）。跨网关传模型名会被 API 以
-    400 Unknown model 拒掉，所以提前拦下来，给出可操作的提示。
+    （如 jev-latest / jev-preview / jev-1.13.0）；magpie 必须带 provider 前缀
+    `typesafe/…`，且只认别名（typesafe/jev-latest / typesafe/jev-preview）。
+    跨网关传模型名会被 API 以 400 Unknown model 拒掉，所以提前拦下来，给出可操作的提示。
     """
     if not model:
         return None
@@ -246,6 +260,15 @@ def model_gateway_conflict(model, gateway):
         if not model.startswith("typesafe/"):
             return (f"模型 {model!r} 看起来不是 OpenRouter 上的 Jev（应形如 typesafe/…）")
         return None
+    # magpie：必须带 provider 前缀，且只认 TypeSafe 侧的别名（jev-latest / jev-preview）
+    prefix = GATEWAY_PRESETS["magpie"].get("model_prefix", "typesafe/jev-")
+    if not model.startswith(prefix):
+        return (f"模型 {model!r} 没带 provider 前缀，magpie 不认；"
+                f"用 {GATEWAY_PRESETS['magpie']['model']}（或 typesafe/jev-preview）")
+    if model.startswith("typesafe/jev-1"):
+        return (f"模型 {model!r} 是版本号命名（官方直连/OpenRouter 那套），"
+                f"magpie→TypeSafe 只认别名；用 typesafe/jev-latest / typesafe/jev-preview")
+    return None
 
 
 def warn_if_overridden(gateway, endpoint, model, explicit_model, explicit_endpoint):
@@ -285,13 +308,14 @@ def probe(gateway):
     """活验证：走一次免费的 GET 拿模型列表，确认端点可达 + key 真的有效。
 
     返回 (ok, 详情文本, 模型名列表)。官方直连用 /v1/models；
-    OpenRouter 用 /api/v1/key（返回 key 的用量，不产生模型调用）。
+    OpenRouter 用 /api/v1/key（返回 key 的用量，不产生模型调用）；
+    magpie 用其根路径（回 name/version/models，不需要 key）。
     """
     key = resolve_api_key(None, gateway)
     if gateway == "official":
         url = "https://api.typesafe.ai" + GATEWAY_PRESETS["official"]["models_path"]
     else:
-        url = "https://openrouter.ai/api/v1/key"
+        url = GATEWAY_PRESETS["magpie"]["probe_url"]
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -305,6 +329,14 @@ def probe(gateway):
         names = [m.get("name") for m in (data.get("models") or [])
                  if isinstance(m, dict) and m.get("name")]
         return True, "key 有效，端点可达", names
+    if gateway == "magpie":
+        # 根路径回 {"name":"magpie","version":…,"models":N,…}；不需要 key。
+        ver, n = data.get("version"), data.get("models")
+        detail = "magpie 路由可达"
+        if ver:
+            detail += f"（v{ver}" + (f"，路由 {n} 个模型）" if n is not None else "）")
+        # magpie 的 /v1/models 不含 Jev（它是 /v1/systemone），只能报已验证的别名
+        return True, detail, ["typesafe/jev-latest", "typesafe/jev-preview"]
     d = data.get("data") or {}
     used = d.get("usage")
     label = d.get("label")
@@ -353,6 +385,8 @@ def do_switch(gateway):
             print("  pi 里跑 /typesafe login，或设置 TYPESAFE_API_KEY")
         elif g == "openrouter":
             print("  设置 OPENROUTER_API_KEY，或配置 ~/.pi/agent/auth.json 的 openrouter.key")
+        else:
+            print("  该网关不需要 key（本机 magpie 路由不校验 Authorization）")
     print(f"\n配置写入 {GATEWAY_CONFIG}（可用 JEV_GATEWAY 环境变量临时覆盖）")
     return 0
 
@@ -395,7 +429,8 @@ def main():
     ap.add_argument("-q", "--question", action="append", default=[],
                     help="name:type:instructions[...]，可多次（type: noul/choice/score）")
     ap.add_argument("-m", "--model", default=None,
-                    help="模型 ID（默认随网关：official=jev-latest，openrouter=typesafe/jev-1.13）")
+                    help="模型 ID（默认随网关：official=jev-latest，openrouter=typesafe/jev-1.13，"
+                         "magpie=typesafe/jev-latest）")
     ap.add_argument("-e", "--endpoint", default=None, help="端点（默认随网关）")
     ap.add_argument("-g", "--gateway", default=None,
                     help=f"网关：{' | '.join(GATEWAY_PRESETS)}（默认 official；读 {GATEWAY_CONFIG} 或 JEV_GATEWAY）")
