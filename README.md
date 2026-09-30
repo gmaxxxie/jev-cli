@@ -160,7 +160,7 @@ Because `jev`, `dual-gate/reflex`, and AutoWriteO's `jev_bridge` all shell out t
 
 ### `jev` — structured decision tool
 
-> **2026-09-30**: this extension has been **uninstalled on the reference machine** (`pi remove ../../dev/jev-cli`); Jev is reached there through the CLI only. The preset table in `extension/jev.ts` was **not** updated in the same pass — it still lists the retired `newapi` preset. Update or delete the extension before installing it on a new device.
+> **2026-09-30**: this extension has been **uninstalled on the reference machine** (`pi remove ../../dev/jev-cli`); Jev is reached there through the CLI only. Its preset table is **not** on par with the CLI: `0da799d` dropped the retired `newapi` preset, so the extension offers `official | openrouter` only — it has **no** `magpie` preset. Update or delete the extension before installing it on a new device.
 
 Registers a `jev` tool for pi: input `state` + `questions`, returns structured judgments. For routing, classification, gate prescreening, etc.
 
@@ -176,7 +176,7 @@ Registers a `/jev` slash command for configuring the CLI defaults inside pi:
 
 - `/jev` — show current config and usage
 - `/jev config` — interactive wizard (gateway, model, endpoint, timeout, default question, API key)
-- `/jev gateway [official|openrouter|magpie]` — show or switch the gateway (writes `~/.pi/agent/jev-gateway.json`); note the shipped extension still lists `newapi` (see the note above)
+- `/jev gateway [official|openrouter]` — show or switch the gateway (writes `~/.pi/agent/jev-gateway.json`); it has no `magpie` preset, so a `magpie` value written by `jev --use magpie` is ignored by the extension, which falls back to `official` (see the note above)
 - `/jev show` — show the current config as JSON
 - `/jev reset` — restore defaults (delete config file)
 
